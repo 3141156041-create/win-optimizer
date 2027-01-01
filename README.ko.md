@@ -1,4 +1,4 @@
-# Win Optimizer · Windows深度优化
+# Windows 심층 최적화
 
 Scan and uninstall bundled/adware apps, force-delete stubborn files,
 clean junk and apply reversible optimizations. Double-click window,
