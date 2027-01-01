@@ -11,4 +11,12 @@
 ## 用法
 双击 exe 打开窗口；命令行：`win-optimizer scan|apps|clean|plan <路径>|delete <路径> --confirm-word DELETE|update`，`--lang` 切换语言。
 
+## 📥 下载直接使用 / Download & run
+
+- **免安装版**：到本仓库 **Releases** 页面下载对应系统的安装包（Windows 为 `.exe`），双击即打开窗口，无需命令行、无需装 Python。
+- **源码一键启动**（需 Python 3.10+）：Windows 双击 `start-windows.bat`，Linux 运行 `./start-linux.sh`，或双击桌面启动脚本。
+- 打包与发布说明见 [PACKAGING.md](PACKAGING.md)。
+- 全部软件也可在 [GitHub 软件商店](https://3141156041-create.github.io/github-app-store/) 里一键下载。
+- 支持作者（爱发电）：https://afdian.com/a/musediary
+
 Copyright (c) 2026 离雨 / Muse (GitHub: 3141156041-create) · MIT License
