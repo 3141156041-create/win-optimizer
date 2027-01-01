@@ -109,5 +109,33 @@ class TestWindow(unittest.TestCase):
             self.assertNotIn(fancy, HTML)
 
 
+class TestSpeed(unittest.TestCase):
+    def test_health_no_powershell_and_cached(self):
+        h1 = engine.health_scan(refresh=True)
+        self.assertTrue(h1["restore"].get("lazy"))
+        import time
+        t = time.perf_counter()
+        engine.health_scan()
+        self.assertLess(time.perf_counter() - t, 0.05)  # 缓存命中
+
+    def test_parallel_delete_big_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "big"
+            for d in range(10):
+                sub = base / ("d%d" % d); sub.mkdir(parents=True)
+                for f in range(50):
+                    (sub / ("f%d.txt" % f)).write_bytes(b"x" * 512)
+            plan = engine.force_delete_plan(str(base))
+            self.assertAlmostEqual(plan["size_mb"], 0.24, places=1)
+            result = engine.force_delete(str(base), confirm_word="DELETE")
+            self.assertTrue(result["ok"], result)
+            self.assertFalse(base.exists())
+
+    def test_html_cached_gzip(self):
+        self.assertIs(webui.render_html(), webui.render_html())
+        self.assertLess(len(webui.render_html_gzip()),
+                        len(webui.render_html().encode()))
+
+
 if __name__ == "__main__":
     unittest.main()

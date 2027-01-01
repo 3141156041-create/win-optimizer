@@ -21,12 +21,35 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 IS_WINDOWS = os.name == "nt"
 CONFIRM_WORD = "DELETE"
 HOME_DIR = Path.home() / ".win-optimizer"
+_CACHE = {}
+_CACHE_LOCK = threading.Lock()
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _cached(key, ttl, fn, refresh=False):
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit and not refresh and now - hit[0] < ttl:
+            return hit[1]
+    value = fn()
+    with _CACHE_LOCK:
+        _CACHE[key] = (time.monotonic(), value)
+    return value
+
+
+def _invalidate(*keys):
+    with _CACHE_LOCK:
+        for k in keys:
+            _CACHE.pop(k, None)
 
 # 常被捆绑/静默安装、广告弹窗多的软件特征（提示用户判断，不定性病毒）
 BUNDLED_HINTS = [
@@ -131,7 +154,7 @@ def _score_app(name, publisher, install_location=""):
     return min(score, 100), level, reasons
 
 
-def scan_installed_apps():
+def _scan_installed_apps():
     """Windows: 读注册表卸载项；其它系统返回标注清楚的示例。"""
     if not IS_WINDOWS:
         demo = [
@@ -168,34 +191,44 @@ def scan_installed_apps():
             try:
                 name_key = winreg.EnumKey(key, i)
                 with winreg.OpenKey(key, name_key) as app_key:
-                    def get(field):
+                    vals = {}
+                    for j in range(winreg.QueryInfoKey(app_key)[1]):
                         try:
-                            return str(winreg.QueryValueEx(app_key, field)[0])
+                            vn, vv, _vt = winreg.EnumValue(app_key, j)
+                            vals[vn] = vv
                         except OSError:
-                            return ""
-                    if get("SystemComponent") == "1" or not get("DisplayName"):
+                            break
+                    name = str(vals.get("DisplayName") or "")
+                    if str(vals.get("SystemComponent")) == "1" or not name:
                         continue
-                    name = get("DisplayName")
                     if name in seen:
                         continue
                     seen.add(name)
-                    size_kb = get("EstimatedSize")
+                    size_kb = vals.get("EstimatedSize") or 0
+                    publisher = str(vals.get("Publisher") or "")
+                    location = str(vals.get("InstallLocation") or "")
                     score, level, reasons = _score_app(
-                        name, get("Publisher"), get("InstallLocation"))
+                        name, publisher, location)
                     apps.append({
-                        "name": name, "publisher": get("Publisher"),
-                        "version": get("DisplayVersion"),
-                        "location": get("InstallLocation"),
+                        "name": name, "publisher": publisher,
+                        "version": str(vals.get("DisplayVersion") or ""),
+                        "location": location,
                         "size_mb": round(int(size_kb) / 1024, 1)
-                        if size_kb.isdigit() else 0,
-                        "uninstall": get("UninstallString"),
-                        "quiet_uninstall": get("QuietUninstallString"),
+                        if str(size_kb).isdigit() else 0,
+                        "uninstall": str(vals.get("UninstallString") or ""),
+                        "quiet_uninstall": str(
+                            vals.get("QuietUninstallString") or ""),
                         "score": score, "level": level, "reasons": reasons,
                         "demo": False})
             except OSError:
                 continue
     apps.sort(key=lambda a: -a["score"])
     return {"demo": False, "apps": apps, "note": ""}
+
+
+
+def scan_installed_apps(refresh=False):
+    return _cached("apps", 60, _scan_installed_apps, refresh)
 
 
 def uninstall_app(app, confirm=False, create_restore=False):
@@ -210,6 +243,7 @@ def uninstall_app(app, confirm=False, create_restore=False):
         return {"ok": False, "error": "示例/非 Windows 环境不执行卸载"}
     if create_restore:
         create_restore_point("卸载前: " + app.get("name", ""))
+    _invalidate("apps", "health")
     _log("uninstall", app.get("name", "") + " :: " + cmd)
     try:
         proc = subprocess.Popen(cmd, shell=True,
@@ -311,25 +345,121 @@ def locking_processes(path):
         return []
 
 
+def _tree_size(path, limit_files=20000):
+    """scandir 单遍统计（DirEntry 自带类型/大小缓存），超限截断。"""
+    total, count, capped = 0, 0, False
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        else:
+                            count += 1
+                            if count > limit_files:
+                                return total, count, True
+                            total += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total, count, capped
+
+
+def _delete_tree_counting(path):
+    """单遍递归删除并计数（scandir），只读文件才改属性重试。"""
+    freed = skipped = 0
+    stack, dirs = [str(path)], []
+    while stack:
+        cur = stack.pop()
+        dirs.append(cur)
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        else:
+                            freed += e.stat(
+                                follow_symlinks=False).st_size
+                            try:
+                                os.remove(e.path)
+                            except PermissionError:
+                                os.chmod(e.path, stat.S_IWRITE)
+                                os.remove(e.path)
+                    except OSError:
+                        skipped += 1
+        except OSError:
+            skipped += 1
+    for d in reversed(dirs):
+        try:
+            os.rmdir(d)
+        except PermissionError:
+            try:
+                os.chmod(d, stat.S_IWRITE); os.rmdir(d)
+            except OSError:
+                skipped += 1
+        except OSError:
+            skipped += 1
+    return freed, skipped
+
+
+def _delete_one(path):
+    """删单个文件/目录，返回 (freed_bytes, skipped)。"""
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            return _delete_tree_counting(path)
+        size = os.path.getsize(path)
+        try:
+            os.remove(path)
+        except PermissionError:
+            os.chmod(path, stat.S_IWRITE)
+            os.remove(path)
+        return size, 0
+    except OSError:
+        return 0, 1
+
+def _delete_children(path, keep=None):
+    """并行删除目录下子项（keep(name) 为真则保留）。单遍计数。"""
+    try:
+        with os.scandir(path) as it:
+            children = [e.path for e in it
+                        if not (keep and keep(e.name))]
+    except OSError:
+        return 0, 1
+    if not children:
+        return 0, 0
+    freed = skipped = 0
+    if len(children) < 16:
+        freed = skipped = 0
+        for c in children:
+            f, sk = _delete_one(c)
+            freed += f; skipped += sk
+        return freed, skipped
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for f, sk in ex.map(_delete_one, children):
+            freed += f; skipped += sk
+    return freed, skipped
+
+
 def force_delete_plan(path):
     p = _norm(path)
     allowed, reason = delete_guard(p)
     exists = os.path.lexists(p)
-    size = 0
+    size, capped = 0, False
     if exists and os.path.isfile(p):
         try:
             size = os.path.getsize(p)
         except OSError:
             pass
     elif exists and os.path.isdir(p):
-        for dirpath, _dirs, files in os.walk(p):
-            for name in files:
-                try:
-                    size += os.path.getsize(os.path.join(dirpath, name))
-                except OSError:
-                    pass
+        size, _n, capped = _tree_size(p)
     return {"path": p, "exists": exists, "is_dir": os.path.isdir(p),
-            "size_mb": round(size / 2**20, 2), "allowed": allowed,
+            "size_mb": round(size / 2**20, 2), "size_capped": capped,
+            "allowed": allowed,
             "reason": reason, "locking": locking_processes(p) if exists else [],
             "steps": ["解除只读属性", "查占用进程（关键系统进程不结束）",
                       "长路径删除", "失败则改名后删",
@@ -337,16 +467,19 @@ def force_delete_plan(path):
 
 
 def _clear_readonly(path):
-    for dirpath, dirs, files in os.walk(path):
-        for name in dirs + files:
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            os.chmod(cur, stat.S_IWRITE)
+        except OSError:
+            pass
+        if os.path.isdir(cur) and not os.path.islink(cur):
             try:
-                os.chmod(os.path.join(dirpath, name), stat.S_IWRITE)
+                with os.scandir(cur) as it:
+                    stack.extend(e.path for e in it)
             except OSError:
                 pass
-    try:
-        os.chmod(path, stat.S_IWRITE)
-    except OSError:
-        pass
 
 
 def _schedule_reboot_delete(path):
@@ -381,10 +514,17 @@ def _take_ownership(path):
 def force_delete(path, confirm_word="", close_locking=False,
                  schedule_reboot=True):
     """强制删除。必须传确认词 DELETE；默认只出计划。"""
-    plan = force_delete_plan(path)
     if confirm_word != CONFIRM_WORD:
         return {"ok": False, "error": "未确认：请输入确认词 " + CONFIRM_WORD,
-                "plan": plan}
+                "plan": force_delete_plan(path)}
+    # 轻量计划：确认后不再全树统计大小，只查占用（需要时）
+    _p = _norm(path)
+    _allowed, _reason = delete_guard(_p)
+    plan = {"path": _p, "exists": os.path.lexists(_p),
+            "is_dir": os.path.isdir(_p), "allowed": _allowed,
+            "reason": _reason,
+            "locking": locking_processes(_p)
+            if close_locking and os.path.lexists(_p) else []}
     if not plan["allowed"]:
         return {"ok": False, "error": plan["reason"], "plan": plan}
     if not plan["exists"]:
@@ -402,14 +542,18 @@ def force_delete(path, confirm_word="", close_locking=False,
                 closed.append(proc["name"])
             except Exception:
                 pass
-    _clear_readonly(p)
     _log("force_delete", p)
     target = ("\\\\?\\" + p) if IS_WINDOWS and len(p) > 240 else p
     try:
         if os.path.isdir(p) and not os.path.islink(p):
-            shutil.rmtree(target)
+            _f, _sk = _delete_children(target)
+            os.rmdir(target)
         else:
-            os.remove(target)
+            try:
+                os.remove(target)
+            except PermissionError:
+                os.chmod(target, stat.S_IWRITE)
+                os.remove(target)
         return {"ok": True, "method": "直接删除", "closed": closed,
                 "plan": plan}
     except OSError as first:
@@ -418,7 +562,8 @@ def force_delete(path, confirm_word="", close_locking=False,
         try:
             os.rename(p, renamed)
             if os.path.isdir(renamed):
-                shutil.rmtree(renamed)
+                _delete_children(renamed)
+                os.rmdir(renamed)
             else:
                 os.remove(renamed)
             return {"ok": True, "method": "改名后删除", "closed": closed,
@@ -428,7 +573,8 @@ def force_delete(path, confirm_word="", close_locking=False,
         if IS_WINDOWS and _take_ownership(p):
             try:
                 if os.path.isdir(p):
-                    shutil.rmtree(p)
+                    _delete_children(p)
+                    os.rmdir(p)
                 else:
                     os.remove(p)
                 return {"ok": True, "method": "取回权限后删除",
@@ -447,18 +593,9 @@ def force_delete(path, confirm_word="", close_locking=False,
 # ---------------- 清理优化 ----------------
 
 def _dir_size(path, limit_files=20000):
-    total, count = 0, 0
     if not os.path.isdir(path):
         return 0, 0
-    for dirpath, _dirs, files in os.walk(path):
-        for name in files:
-            count += 1
-            if count > limit_files:
-                return total, count
-            try:
-                total += os.path.getsize(os.path.join(dirpath, name))
-            except OSError:
-                pass
+    total, count, _cap = _tree_size(path, limit_files)
     return total, count
 
 
@@ -484,27 +621,34 @@ def cleanup_targets():
             ("recycle", "回收站", [])]
 
 
-def scan_cleanup():
-    items = []
-    for key, label, paths in cleanup_targets():
+def _scan_cleanup():
+    def one(target):
+        key, label, paths = target
         size, count = 0, 0
         for path in paths:
             if key == "thumb_cache":
-                for f in Path(path).glob("thumbcache_*.db") if Path(path).is_dir() else []:
-                    try:
-                        size += f.stat().st_size; count += 1
-                    except OSError:
-                        pass
+                if Path(path).is_dir():
+                    for f in Path(path).glob("thumbcache_*.db"):
+                        try:
+                            size += f.stat().st_size; count += 1
+                        except OSError:
+                            pass
                 continue
-            s, c = _dir_size(str(path))
-            size += s; count += c
-        items.append({"key": key, "label": label,
-                      "paths": [str(p) for p in paths],
-                      "size_mb": round(size / 2**20, 2), "files": count,
-                      "demo": not IS_WINDOWS})
+            sz, c = _dir_size(str(path))
+            size += sz; count += c
+        return {"key": key, "label": label,
+                "paths": [str(p) for p in paths],
+                "size_mb": round(size / 2**20, 2), "files": count,
+                "demo": not IS_WINDOWS}
+    targets = cleanup_targets()
+    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as ex:
+        items = list(ex.map(one, targets))
     return {"demo": not IS_WINDOWS, "items": items,
             "total_mb": round(sum(i["size_mb"] for i in items), 2)}
 
+
+def scan_cleanup(refresh=False):
+    return _cached("cleanup", 30, _scan_cleanup, refresh)
 
 def run_cleanup(keys, confirm=False):
     if not confirm:
@@ -512,6 +656,7 @@ def run_cleanup(keys, confirm=False):
                 "scan": scan_cleanup()}
     freed, skipped, done = 0, 0, []
     targets = {k: (label, paths) for k, label, paths in cleanup_targets()}
+    jobs = []
     for key in keys or []:
         if key not in targets:
             continue
@@ -526,23 +671,18 @@ def run_cleanup(keys, confirm=False):
                     skipped += 1
             continue
         for path in paths:
-            if not Path(path).is_dir():
-                continue
-            for child in list(Path(path).iterdir()):
-                if key == "thumb_cache" and not child.name.startswith(
-                        ("thumbcache_", "iconcache_")):
-                    continue
-                try:
-                    size = (child.stat().st_size if child.is_file()
-                            else _dir_size(str(child))[0])
-                    if child.is_dir() and not child.is_symlink():
-                        shutil.rmtree(child)
-                    else:
-                        child.unlink()
-                    freed += size
-                except OSError:
-                    skipped += 1  # 占用中的跳过，不强删
+            if Path(path).is_dir():
+                keep = (lambda n: not n.startswith(
+                    ("thumbcache_", "iconcache_"))) \
+                    if key == "thumb_cache" else None
+                jobs.append((str(path), keep))
         done.append(label)
+    if jobs:
+        with ThreadPoolExecutor(max_workers=min(8, len(jobs))) as ex:
+            for f, sk in ex.map(lambda j: _delete_children(j[0], j[1]),
+                                jobs):
+                freed += f; skipped += sk
+    _invalidate("cleanup", "health")
     _log("cleanup", "%s freed=%.1fMB skipped=%d"
          % (",".join(keys or []), freed / 2**20, skipped))
     return {"ok": True, "freed_mb": round(freed / 2**20, 2),
@@ -569,7 +709,7 @@ def _save_backup(section, data):
                     encoding="utf-8")
 
 
-def scan_startup():
+def _scan_startup():
     if not IS_WINDOWS:
         demo = [{"name": "示例推广助手", "command": "C:\\...\\push.exe",
                  "source": "HKCU Run（示例）", "suggest": True},
@@ -603,6 +743,11 @@ def scan_startup():
     return {"demo": False, "items": items}
 
 
+
+def scan_startup(refresh=False):
+    return _cached("startup", 60, _scan_startup, refresh)
+
+
 def disable_startup(name, confirm=False):
     if not confirm:
         return {"ok": False, "error": "需要确认"}
@@ -619,6 +764,7 @@ def disable_startup(name, confirm=False):
             _save_backup("startup", {"hive": label, "name": name,
                                      "command": str(command)})
             winreg.DeleteValue(key, name)
+            _invalidate("startup", "health")
             _log("disable_startup", name)
             return {"ok": True, "note": "已禁用并备份，可在「还原备份」恢复"}
         except OSError:
@@ -724,21 +870,26 @@ def restore_backups():
 
 # ---------------- 还原点 ----------------
 
-def restore_point_status():
+def _restore_point_status():
     if not IS_WINDOWS:
         return {"supported": False, "note": "非 Windows 环境无系统还原点"}
     try:
         out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
              "Get-ComputerRestorePoint | Select-Object -Last 1 | "
              "ConvertTo-Json -Compress"],
-            capture_output=True, text=True, timeout=60,
-            stdin=subprocess.DEVNULL)
+            capture_output=True, text=True, timeout=8,
+            stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW)
         return {"supported": True, "is_admin": is_admin(),
                 "last": out.stdout.strip()[:300]}
     except Exception as exc:
         return {"supported": True, "is_admin": is_admin(),
                 "error": str(exc)}
+
+
+
+def restore_point_status(refresh=False):
+    return _cached("restore", 300, _restore_point_status, refresh)
 
 
 def create_restore_point(description="Win Optimizer 操作前"):
@@ -762,10 +913,13 @@ def create_restore_point(description="Win Optimizer 操作前"):
         return {"ok": False, "error": str(exc)}
 
 
-def health_scan():
-    apps = scan_installed_apps()
-    cleanup = scan_cleanup()
-    startup = scan_startup()
+def _health_scan():
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_apps = ex.submit(scan_installed_apps)
+        f_clean = ex.submit(scan_cleanup)
+        f_start = ex.submit(scan_startup)
+        apps, cleanup, startup = (f_apps.result(), f_clean.result(),
+                                  f_start.result())
     risky = [a for a in apps["apps"] if a["level"] in ("high", "medium")]
     score = 100 - min(40, len(risky) * 10) \
         - min(30, int(cleanup["total_mb"] // 500)) \
@@ -776,4 +930,10 @@ def health_scan():
             "cleanup_mb": cleanup["total_mb"],
             "startup_suggest": sum(1 for s in startup["items"]
                                    if s["suggest"]),
-            "restore": restore_point_status()}
+            # 还原点状态走 PowerShell 很慢，不阻塞健康扫描，按需查
+            "restore": {"supported": IS_WINDOWS, "is_admin": is_admin(),
+                        "lazy": True}}
+
+
+def health_scan(refresh=False):
+    return _cached("health", 30, _health_scan, refresh)

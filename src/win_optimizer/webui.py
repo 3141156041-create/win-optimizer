@@ -1,6 +1,7 @@
 # Copyright (c) 2026 离雨 / Muse (GitHub: 3141156041-create)
 # SPDX-License-Identifier: MIT · Watermark: MUSE-WM-cb91820c-7c8cf299
 """Clean minimal desktop window. Zero dependencies, 127.0.0.1 only."""
+import gzip
 import json
 import platform
 import shutil
@@ -28,10 +29,27 @@ _ICON_SVG = (
 _last_ping = time.time()
 
 
+_HTML_CACHE = None
+
+
 def render_html():
-    return (HTML.replace("__UI_JSON__", json.dumps(UI, ensure_ascii=False))
+    global _HTML_CACHE
+    if _HTML_CACHE is None:
+        _HTML_CACHE = (HTML.replace(
+            "__UI_JSON__", json.dumps(UI, ensure_ascii=False))
             .replace("__ICON_URI__",
                      urllib.parse.quote(_ICON_SVG, safe="")))
+    return _HTML_CACHE
+
+
+_HTML_GZIP = None
+
+
+def render_html_gzip():
+    global _HTML_GZIP
+    if _HTML_GZIP is None:
+        _HTML_GZIP = gzip.compress(render_html().encode("utf-8"), 6)
+    return _HTML_GZIP
 
 
 def handle_api(path, body):
@@ -44,9 +62,9 @@ def handle_api(path, body):
                                                 platform.machine()),
                          "system": engine.system_info()}
         if path == "/api/health":
-            return 200, engine.health_scan()
+            return 200, engine.health_scan(refresh=bool(body.get("refresh")))
         if path == "/api/apps":
-            return 200, engine.scan_installed_apps()
+            return 200, engine.scan_installed_apps(refresh=bool(body.get("refresh")))
         if path == "/api/uninstall":
             return 200, engine.uninstall_app(
                 body.get("app") or {}, confirm=bool(body.get("confirm")),
@@ -60,12 +78,12 @@ def handle_api(path, body):
                 close_locking=bool(body.get("close_locking")),
                 schedule_reboot=bool(body.get("schedule_reboot", True)))
         if path == "/api/cleanup" and not body.get("keys"):
-            return 200, engine.scan_cleanup()
+            return 200, engine.scan_cleanup(refresh=bool(body.get("refresh")))
         if path == "/api/cleanup":
             return 200, engine.run_cleanup(
                 body.get("keys"), confirm=bool(body.get("confirm")))
         if path == "/api/startup":
-            return 200, engine.scan_startup()
+            return 200, engine.scan_startup(refresh=bool(body.get("refresh")))
         if path == "/api/startup/disable":
             return 200, engine.disable_startup(
                 body.get("name", ""), confirm=bool(body.get("confirm")))
@@ -105,7 +123,14 @@ def make_handler():
             global _last_ping
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
-                self._send(200, render_html().encode("utf-8"), "text/html")
+                raw = render_html_gzip()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Cache-Control", "max-age=3600")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
             elif path == "/api/ping":
                 _last_ping = time.time()
                 self._send(200, {"ok": True})
@@ -159,6 +184,9 @@ def main(argv=None):
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler())
     url = "http://127.0.0.1:%d/" % server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    # 后台预热扫描缓存，窗口打开即有数据（不阻塞启动）
+    threading.Thread(target=lambda: engine.health_scan(),
+                     daemon=True).start()
     global _last_ping
     _last_ping = time.time()
     if _open_window(url):

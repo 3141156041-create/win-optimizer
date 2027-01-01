@@ -71,8 +71,8 @@ $("page").innerHTML="<p>"+t("running")+"</p>";
 if(p==="overview"){data.health=await api("/api/health");renderOverview()}
 else if(p==="apps"){data.apps=await api("/api/apps");renderApps()}
 else if(p==="force")renderForce();
-else if(p==="cleanup"){data.clean=await api("/api/cleanup");
-data.opts=await api("/api/optimizations");renderCleanup()}
+else if(p==="cleanup"){[data.clean,data.opts]=await Promise.all(
+[api("/api/cleanup"),api("/api/optimizations")]);renderCleanup()}
 else if(p==="startup"){data.startup=await api("/api/startup");renderStartup()}
 else renderBackup();
 $("note").textContent=(data.health&&data.health.demo?t("demo_note")+" · ":"")
@@ -83,9 +83,11 @@ $("page").innerHTML=`<div class="cards">
 <div class="card"><div class="num">${h.risky_apps}</div><div class="lab">${t("risky")}</div></div>
 <div class="card"><div class="num">${h.cleanup_mb} MB</div><div class="lab">${t("junk")}</div></div>
 <div class="card"><div class="num">${h.startup_suggest}</div><div class="lab">${t("suggest_off")}</div></div></div>
-<button class="btn" onclick="go('overview')">${t("scan")}</button>
+<button class="btn" onclick="rescan()">${t("scan")}</button>
 <button class="btn grey" onclick="restorePoint()">${t("create_restore")}</button>
 <button class="btn grey" onclick="checkUpdate()">${t("update")}</button>`}
+async function rescan(){$("page").innerHTML="<p>"+t("running")+"</p>";
+data.health=await api("/api/health",{refresh:true});renderOverview()}
 async function restorePoint(){show(await api("/api/restore-point",{confirm:true}))}
 async function checkUpdate(){show(await api("/api/update"))}
 function renderApps(){const a=data.apps;
