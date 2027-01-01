@@ -15,6 +15,7 @@
 import argparse
 import ast
 import hashlib
+import importlib.util
 import hmac
 import json
 import marshal
@@ -106,6 +107,18 @@ def _hidden_imports(src_dir):
                 elif isinstance(node, ast.ImportFrom):
                     if node.level == 0 and node.module:
                         mods.add(node.module)
+                        # from tkinter import filedialog/ttk、from xml.etree
+                        # import ElementTree 等子模块：只加父包 PyInstaller
+                        # 不会带上子模块，打包后回退窗口/功能会 ImportError。
+                        for alias in node.names:
+                            if alias.name == "*":
+                                continue
+                            full = node.module + "." + alias.name
+                            try:
+                                if importlib.util.find_spec(full) is not None:
+                                    mods.add(full)
+                            except Exception:
+                                pass
     # 本包由加密载荷提供；webview 为可选依赖，CI 未装时不能强求
     mods = {m for m in mods
              if m.split(".")[0] not in (PACKAGE, "webview", "__future__")}

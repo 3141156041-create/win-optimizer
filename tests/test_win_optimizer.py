@@ -137,5 +137,34 @@ class TestSpeed(unittest.TestCase):
                         len(webui.render_html().encode()))
 
 
+
+class TestAppNames(unittest.TestCase):
+    EXPECTED = ('Windows深度优化', 'Windows Deep Optimizer', 'Windows深度最適化', 'Windows 심층 최적화', 'Optimizador profundo de Windows', 'Optimiseur approfondi Windows', 'Windows-Tiefenoptimierung', 'Otimizador profundo do Windows', 'Глубокая оптимизация Windows', 'مُحسِّن Windows العميق')
+
+    def test_app_names_10_langs(self):
+        from win_optimizer.i18n import APP_NAMES, LANGS, app_name
+        self.assertEqual(len(APP_NAMES), 10)
+        self.assertEqual(tuple(APP_NAMES), self.EXPECTED)
+        self.assertEqual(len(LANGS), 10)
+        for lang, name in zip(LANGS, self.EXPECTED):
+            self.assertEqual(app_name(lang), name, lang)
+        self.assertEqual(app_name("zh-CN"), self.EXPECTED[0])
+        self.assertEqual(app_name("en-US"), self.EXPECTED[1])
+        self.assertEqual(app_name("xx-unknown"), self.EXPECTED[0])
+        self.assertEqual(app_name(None), self.EXPECTED[0])
+        self.assertEqual(app_name(""), self.EXPECTED[0])
+
+    def test_ui_title_follows_language(self):
+        from win_optimizer.i18n import LANGS, UI
+        for lang, name in zip(LANGS, self.EXPECTED):
+            self.assertEqual(UI[lang]["title"], name, lang)
+        self.assertNotEqual(UI["zh-CN"]["title"], UI["en"]["title"])
+
+    def test_html_and_window_title_chinese(self):
+        from win_optimizer.webui import TITLE
+        self.assertIn("<title>Windows深度优化</title>", HTML)
+        self.assertIn('document.title=t("title")', HTML)
+        self.assertEqual(TITLE, "Windows深度优化")
+
 if __name__ == "__main__":
     unittest.main()

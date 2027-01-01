@@ -42,7 +42,7 @@ input[type=text]{background:#2c2c2e;border-color:#48484a;color:#f5f5f7}
 [dir=rtl] .nav button{text-align:right}
 </style></head><body><div class="wrap">
 <aside class="side"><div class="logo"><img src="data:image/svg+xml;utf8,__ICON_URI__" alt="">
-<div><b id="t-title"></b><span>Win Optimizer</span></div></div>
+<div><b id="t-title"></b><span id="t-subname">Windows Deep Optimizer</span></div></div>
 <nav class="nav" id="nav"></nav>
 <select id="lang"></select></aside>
 <main class="main"><h1 id="h1"></h1><div class="sub" id="sub"></div>
@@ -62,7 +62,9 @@ $("out").textContent=typeof o==="string"?o:JSON.stringify(o,null,1)}
 function esc(s){return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
 function renderNav(){$("nav").innerHTML=PAGES.map(p=>
 `<button class="${p===page?"on":""}" onclick="go('${p}')">${t(p)}</button>`).join("");
-$("t-title").textContent=t("title");$("h1").textContent=t(page);
+$("t-title").textContent=t("title");document.title=t("title");
+$("t-subname").textContent=lang==="zh-CN"?"Windows Deep Optimizer":"Windows深度优化";
+$("h1").textContent=t(page);
 $("sub").textContent=t("subtitle");
 document.documentElement.lang=lang;
 document.documentElement.dir=lang==="ar"?"rtl":"ltr"}
@@ -137,5 +139,6 @@ const sel=$("lang");sel.innerHTML=Object.keys(UI).map(l=>
 `<option value="${l}" ${l===lang?"selected":""}>${l}</option>`).join("");
 sel.onchange=()=>{lang=sel.value;localStorage.setItem("wo-lang",lang);go(page)};
 go(page);
+setInterval(()=>fetch("/api/ping").catch(()=>{}),4000);
 </script></body></html>
 """

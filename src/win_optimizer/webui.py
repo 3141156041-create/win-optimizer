@@ -3,14 +3,17 @@
 """Clean minimal desktop window. Zero dependencies, 127.0.0.1 only."""
 import gzip
 import json
+import os
 import platform
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from . import __version__, engine, updates
 from .app_html import HTML
@@ -155,6 +158,42 @@ def make_handler():
     return Handler
 
 
+
+def _browser_candidates():
+    """Edge/Chrome 可执行文件候选。
+
+    Windows 上 Edge/Chrome 通常不在 PATH 里，只用 shutil.which 会找不到，
+    然后误跳默认浏览器；必须查 Program Files / LOCALAPPDATA 固定位置。
+    """
+    names = []
+    if sys.platform.startswith("win"):
+        for root in (os.environ.get("ProgramFiles(x86)", ""),
+                     os.environ.get("ProgramFiles", ""),
+                     os.environ.get("LOCALAPPDATA", "")):
+            if root:
+                names += [os.path.join(
+                    root, r"Microsoft\Edge\Application\msedge.exe"),
+                    os.path.join(
+                        root, r"Google\Chrome\Application\chrome.exe")]
+        names += ["msedge", "chrome"]
+    elif sys.platform == "darwin":
+        names += ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                  "microsoft-edge", "google-chrome"]
+    else:
+        names += ["microsoft-edge", "google-chrome", "google-chrome-stable",
+                  "chromium", "chromium-browser", "brave-browser"]
+    found = []
+    for name in names:
+        try:
+            path = name if os.path.isfile(name) else shutil.which(name)
+        except Exception:
+            path = None
+        if path and path not in found:
+            found.append(path)
+    return found
+
+
 def _open_window(url):
     try:
         import webview
@@ -163,22 +202,24 @@ def _open_window(url):
         return True
     except Exception:
         pass
-    for name in ("msedge", "chrome", "google-chrome", "chromium",
-                 "chromium-browser"):
-        exe = shutil.which(name)
-        if exe:
-            try:
-                subprocess.Popen([exe, "--app=" + url,
-                                  "--window-size=1120,800"],
-                                 stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-                return False
-            except Exception:
-                continue
+    for exe in _browser_candidates():
+        # 独立 profile：已开着 Edge/Chrome 时 --app 也开独立应用窗口，
+        # 不会把页面塞进已有浏览器窗口/标签页。
+        profile = Path.home() / ".cache" / "win-optimizer" / "browser-profile"
+        try:
+            profile.mkdir(parents=True, exist_ok=True)
+            subprocess.Popen([exe, "--app=" + url,
+                              "--window-size=1120,800",
+                              "--user-data-dir=" + str(profile),
+                              "--no-first-run", "--disable-extensions"],
+                             stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+            return False
+        except Exception:
+            continue
     webbrowser.open(url)
     return False
-
 
 def main(argv=None):
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler())
@@ -188,13 +229,19 @@ def main(argv=None):
     threading.Thread(target=lambda: engine.health_scan(),
                      daemon=True).start()
     global _last_ping
-    _last_ping = time.time()
+    started = time.time()
+    _last_ping = started
     if _open_window(url):
         server.shutdown()
         return 0
-    deadline = time.time() + 180
-    while time.time() < deadline or time.time() - _last_ping < 20:
-        if time.time() - _last_ping > 20 and time.time() > deadline - 160:
+    # 首次 ping 前给足冷启动时间；之后关窗 ping 停 25 秒自动退出。
+    seen_ping = False
+    while True:
+        if _last_ping > started:
+            seen_ping = True
+        if seen_ping and time.time() - _last_ping > 25:
+            break
+        if not seen_ping and time.time() - started > 180:
             break
         time.sleep(1)
     server.shutdown()
@@ -204,6 +251,7 @@ def main(argv=None):
 def self_test():
     html_text = render_html()
     assert "__UI_JSON__" not in html_text and "Windows深度优化" in html_text
+    assert "/api/ping" in html_text  # 无 ping 页面会在约20秒后被误判关窗
     for path in ("/api/health", "/api/apps", "/api/cleanup",
                  "/api/startup", "/api/optimizations"):
         status, _payload = handle_api(path, {})
