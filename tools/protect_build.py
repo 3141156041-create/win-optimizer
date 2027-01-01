@@ -73,6 +73,8 @@ def _strip_code(code):
 def _compile_module(path):
     with open(path, encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=path)
+    # 去掉 __future__ 导入：编译期指令，运行时不应再 import（打包会漏）
+    tree.body=[n for n in tree.body if not (isinstance(n, ast.ImportFrom) and n.module=="__future__")]
     # 去文档字符串（混淆一层；optimize=2 同时去 assert）
     for node in ast.walk(tree):
         if isinstance(node, (ast.Module, ast.FunctionDef,
@@ -82,7 +84,8 @@ def _compile_module(path):
                     and isinstance(node.body[0].value.value, str)):
                 node.body = node.body[1:] or [ast.Pass()]
     ast.fix_missing_locations(tree)
-    code = compile(tree, "<" + PROJECT + ">", "exec", optimize=2)
+    import __future__ as _fut
+    code = compile(tree, "<" + PROJECT + ">", "exec", flags=_fut.annotations.compiler_flag, optimize=2)
     return _strip_code(code)
 
 
@@ -98,12 +101,14 @@ def _hidden_imports(src_dir):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         mods.add(alias.name)
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id=="__import__" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value,str):
+                    mods.add(node.args[0].value)
                 elif isinstance(node, ast.ImportFrom):
                     if node.level == 0 and node.module:
                         mods.add(node.module)
     # 本包由加密载荷提供；webview 为可选依赖，CI 未装时不能强求
     mods = {m for m in mods
-             if m.split(".")[0] not in (PACKAGE, "webview")}
+             if m.split(".")[0] not in (PACKAGE, "webview", "__future__")}
     return sorted(mods)
 
 
@@ -163,7 +168,7 @@ def build(out_dir):
               encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)
     with open(os.path.join(out_dir, "hidden_imports.txt"), "w",
-              encoding="utf-8") as f:
+              encoding="utf-8", newline="\n") as f:
         f.write("\n".join(_hidden_imports(src_dir)) + "\n")
     print("protected payload:", len(modules), "modules,",
           len(payload), "bytes ->", out_dir)
