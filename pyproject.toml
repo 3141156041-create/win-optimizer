@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "win-optimizer"
+version = "0.1.0"
+description = "Windows深度优化：流氓/捆绑软件扫描卸载、顽固文件强制删除（解锁占用/重启删除）、垃圾清理、启动项与可逆优化，删除前还原点提示，10大语言。"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+keywords = ["windows", "cleanup", "uninstall", "force-delete", "optimizer"]
+
+[project.scripts]
+win-optimizer = "win_optimizer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
